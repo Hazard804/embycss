@@ -89,7 +89,9 @@ class ExtraFanart {
 		this.JAVDB_CACHE_KEY = 'javdb_cache'; // localStorage 键名
 		this.JAVDB_CACHE_MAX_SIZE = 500 * 1024; // 最大缓存大小 500KB
 		this.JAVDB_CACHE_MAX_ITEMS = 50; // 最大缓存条目数
-		this.JAVDB_CACHE_EXPIRY_HOURS = 24; // 缓存过期时间（小时）
+		this.JAVDB_CACHE_EXPIRY_HOURS = 24; // 短评缓存过期时间（小时）
+		// 番号 → movieId 的映射基本不会变，单独给长缓存，减少登录后的搜索请求（降低风控风险）
+		this.JAVDB_MOVIE_CACHE_EXPIRY_HOURS = 24 * 7;
 		this.javdbCache = this.loadJavdbCache(); // 从 localStorage 加载缓存
 		
 		this.startImageIndex = parseInt(localStorage.getItem('extraFanartStartIndex')) || 2;
@@ -3366,8 +3368,10 @@ static isDetailsPage() {
 				buttonElement.innerHTML = '<span class="jv-btn-spinner"></span>';
 			}
 			
-			// 检查是否有保存的凭据，如果没有则显示登录框
-			if (!this.hasCredentials()) {
+			// JavDB 现在要求搜索/详情接口登录，但短评接口不需要。
+			// 搜索缓存命中时（同一番号再次点击）完全不触发登录，把登录态用到最少，降低风控风险。
+			const needSearchRequest = !this.getCachedMovieSearch(code);
+			if (needSearchRequest && !this.hasCredentials()) {
 				// 恢复按钮状态后再显示弹窗
 				if (buttonElement) {
 					buttonElement.classList.remove('loading');
@@ -3383,24 +3387,7 @@ static isDetailsPage() {
 			}
 			
 			try {
-				// 先登录获取 token
-				const token = await this.javdbLogin();
-				if (!token) {
-					// Token 获取失败，可能凭据过期，恢复按钮状态后提示重新输入
-					if (buttonElement) {
-						buttonElement.classList.remove('loading');
-						buttonElement.textContent = originalText;
-						buttonElement.style.minWidth = originalMinWidth;
-					}
-					
-					this.showCredentialsModal(() => {
-						// 登录成功后再试一次
-						this.handleReviewButtonClick(code, buttonElement);
-					});
-					return;
-				}
-
-				// 搜索影片获取 movie_id
+				// 搜索影片获取 movie_id（内部按需登录；搜索缓存命中时不会发起任何请求）
 				let movieInfo = await this.searchJavdbMovie(code);
 
 				// 如果未找到，尝试去除开头数字的重试机制
@@ -3439,6 +3426,13 @@ static isDetailsPage() {
 				// 显示短评弹窗
 				this.showReviewsModal(movieInfo, reviewsData);
 			} catch (error) {
+				// 登录态缺失或被服务端拒绝：引导用户重新输入账号，而不是报“获取失败”
+				if (error && error.javdbAuthRequired) {
+					this.showCredentialsModal(() => {
+						this.handleReviewButtonClick(code, buttonElement);
+					});
+					return;
+				}
 				console.error('[ExtraFanart] 获取短评失败:', error);
 				this.showToast('获取短评失败，请稍后重试');
 				throw error; // 重新抛出以便最后的finally块处理
@@ -3698,12 +3692,13 @@ static isDetailsPage() {
 	static cleanExpiredCache(cache) {
 		const now = Date.now();
 		const expiryMs = this.JAVDB_CACHE_EXPIRY_HOURS * 60 * 60 * 1000;
+		const movieExpiryMs = this.JAVDB_MOVIE_CACHE_EXPIRY_HOURS * 60 * 60 * 1000;
 		let cleaned = 0;
 		
 		// 清理过期的影片搜索结果
 		if (cache.movies) {
 			for (const key of Object.keys(cache.movies)) {
-				if (now - cache.movies[key].timestamp > expiryMs) {
+				if (now - cache.movies[key].timestamp > movieExpiryMs) {
 					delete cache.movies[key];
 					cleaned++;
 				}
@@ -3791,8 +3786,8 @@ static isDetailsPage() {
 		const cached = this.javdbCache.movies[code.toUpperCase()];
 		if (!cached) return null;
 		
-		// 检查是否过期
-		const expiryMs = this.JAVDB_CACHE_EXPIRY_HOURS * 60 * 60 * 1000;
+		// 检查是否过期（影片映射用长缓存，7 天）
+		const expiryMs = this.JAVDB_MOVIE_CACHE_EXPIRY_HOURS * 60 * 60 * 1000;
 		if (Date.now() - cached.timestamp > expiryMs) {
 			delete this.javdbCache.movies[code.toUpperCase()];
 			return null;
@@ -4004,6 +3999,102 @@ static isDetailsPage() {
 		return await this.javdbLoginWithCredentials(credentials.username, credentials.password);
 	}
 	
+	// JavDB 现在要求所有接口都带登录态：
+	// 未登录时 HTTP 仍返回 200，但响应体是 { success: 0, message: "請登錄帳號" }，
+	// 所以不能只判断 response.ok，必须同时检查 success 字段。
+	static isJavdbAuthError(response, data) {
+		if (response && (response.status === 401 || response.status === 403)) {
+			return true;
+		}
+		const message = (data && data.message) || '';
+		return !!(data && data.success === 0 && /登[錄录]|未登录|login|unauthorized/i.test(message));
+	}
+
+	// 清掉本地失效的 token 重新登录（用于登录态过期的自动恢复）
+	static async javdbRelogin() {
+		this.javdbToken = null;
+		this.javdbTokenExpiry = null;
+		localStorage.removeItem('javdb_token');
+		localStorage.removeItem('javdb_token_expiry');
+		return await this.javdbLogin();
+	}
+
+	// 统一的 JavDB 请求入口：自动附加签名；默认带登录态，登录态失效时自动重登并重试一次。
+	// auth: 'required' = 必须登录（搜索 / 详情）；'never' = 不带登录态（短评接口实测免登录）
+	static async javdbFetch(path, params = null, options = {}) {
+		const { method = 'GET', retryOnAuth = true, auth = 'required' } = options;
+		const useAuth = auth !== 'never';
+
+		let url = `https://jdforrepam.com${path}`;
+		if (params) {
+			const query = params instanceof URLSearchParams
+				? params.toString()
+				: new URLSearchParams(params).toString();
+			if (query) url += `?${query}`;
+		}
+
+		const send = async (token) => {
+			const headers = {
+				'User-Agent': 'Dart/3.5 (dart:io)',
+				'Accept-Language': 'zh-TW',
+				'Host': 'jdforrepam.com',
+				'jdSignature': this.generateJavdbSignature()
+			};
+			if (token) {
+				headers['Authorization'] = `Bearer ${token}`;
+			}
+			const response = await fetch(url, { method, headers });
+			let data = null;
+			try {
+				data = await response.json();
+			} catch (err) {
+				data = null;
+			}
+			return { response, data };
+		};
+
+		// 不需要登录态的接口直接匿名请求，连登录请求都不发（少一次会话，降低风控风险）
+		let token = useAuth ? await this.javdbLogin() : null;
+		if (useAuth && !token) {
+			const err = new Error('JavDB 未登录');
+			err.javdbAuthRequired = true;
+			throw err;
+		}
+		let result = await send(token);
+
+		// 登录态失效（token 过期 / 被踢下线）：清 token 重登后重试一次，避免无限循环
+		if (useAuth && retryOnAuth && this.isJavdbAuthError(result.response, result.data)) {
+			console.log('[ExtraFanart] JavDB 登录态已失效，重新登录后重试');
+			const newToken = await this.javdbRelogin();
+			if (!newToken) {
+				const err = new Error('JavDB 重新登录失败');
+				err.javdbAuthRequired = true;
+				throw err;
+			}
+			result = await send(newToken);
+			if (this.isJavdbAuthError(result.response, result.data)) {
+				const err = new Error('JavDB 登录态无效');
+				err.javdbAuthRequired = true;
+				throw err;
+			}
+		}
+
+		if (!result.response.ok) {
+			throw new Error(`JavDB 请求失败: ${result.response.status} ${path}`);
+		}
+		if (useAuth && this.isJavdbAuthError(result.response, result.data)) {
+			const err = new Error('JavDB 需要登录才能访问');
+			err.javdbAuthRequired = true;
+			throw err;
+		}
+		if (result.data && result.data.success === 0) {
+			// 业务层失败（影片不存在等），不抛异常，交给调用方按“无数据”处理
+			return null;
+		}
+
+		return result.data;
+	}
+
 	// 搜索 JavDB 影片获取 movie_id（带缓存）
 	static async searchJavdbMovie(code) {
 		// 先检查缓存
@@ -4014,8 +4105,8 @@ static isDetailsPage() {
 		}
 		
 		try {
-			const url = 'https://jdforrepam.com/api/v2/search';
-			const params = new URLSearchParams({
+			// JavDB 已要求搜索接口登录，统一走 javdbFetch（自动带签名与登录态）
+			const data = await this.javdbFetch('/api/v2/search', {
 				q: code,
 				page: 1,
 				type: 'movie',
@@ -4025,23 +4116,8 @@ static isDetailsPage() {
 				movie_filter_by: 'all',
 				movie_sort_by: 'relevance'
 			});
-			
-			const response = await fetch(`${url}?${params.toString()}`, {
-				method: 'GET',
-				headers: {
-					'User-Agent': 'Dart/3.5 (dart:io)',
-					'Accept-Language': 'zh-TW',
-					'Host': 'jdforrepam.com',
-					'jdSignature': this.generateJavdbSignature()
-				}
-			});
-			
-			if (!response.ok) {
-				throw new Error(`搜索失败: ${response.status}`);
-			}
-			
-			const data = await response.json();
-			if (data.data && data.data.movies && data.data.movies.length > 0) {
+
+			if (data && data.data && data.data.movies && data.data.movies.length > 0) {
 				const movie = data.data.movies[0];
 				console.log('[ExtraFanart] 找到 JavDB 影片:', movie.number, 'ID:', movie.id);
 				const movieInfo = {
@@ -4058,6 +4134,10 @@ static isDetailsPage() {
 			
 			return null;
 		} catch (error) {
+			// 需要登录的通知直接上抛，由调用方弹登录框，不要吞成“未找到番号”
+			if (error && error.javdbAuthRequired) {
+				throw error;
+			}
 			console.error('[ExtraFanart] JavDB 搜索失败:', error);
 			return null;
 		}
@@ -4066,23 +4146,8 @@ static isDetailsPage() {
 	// 获取 JavDB 影片详情（包含评分）
 	static async getJavdbMovieDetail(movieId) {
 		try {
-			const url = `https://jdforrepam.com/api/v4/movies/${movieId}`;
-			
-			const response = await fetch(url, {
-				method: 'GET',
-				headers: {
-					'User-Agent': 'Dart/3.5 (dart:io)',
-					'Accept-Language': 'zh-TW',
-					'Host': 'jdforrepam.com',
-					'jdSignature': this.generateJavdbSignature()
-				}
-			});
-			
-			if (!response.ok) {
-				throw new Error(`获取详情失败: ${response.status}`);
-			}
-			
-			const data = await response.json();
+			const data = await this.javdbFetch(`/api/v4/movies/${encodeURIComponent(movieId)}`);
+
 			if (data.data && data.data.movie) {
 				const movie = data.data.movie;
 				return {
@@ -4097,6 +4162,9 @@ static isDetailsPage() {
 			
 			return null;
 		} catch (error) {
+			if (error && error.javdbAuthRequired) {
+				throw error;
+			}
 			console.error('[ExtraFanart] 获取 JavDB 影片详情失败:', error);
 			return null;
 		}
@@ -4112,36 +4180,15 @@ static isDetailsPage() {
 		}
 		
 		try {
-			const url = `https://jdforrepam.com/api/v1/movies/${movieId}/reviews`;
-			const params = new URLSearchParams({
-				page: page,
-				sort_by: sortBy,
-				limit: 20
-			});
-			
-			const headers = {
-				'User-Agent': 'Dart/3.5 (dart:io)',
-				'Accept-Language': 'zh-TW',
-				'Host': 'jdforrepam.com',
-				'jdSignature': this.generateJavdbSignature()
-			};
-			
-			// 如果有 token，添加授权头
-			if (this.javdbToken) {
-				headers['Authorization'] = `Bearer ${this.javdbToken}`;
-			}
-			
-			const response = await fetch(`${url}?${params.toString()}`, {
-				method: 'GET',
-				headers: headers
-			});
-			
-			if (!response.ok) {
-				throw new Error(`获取短评失败: ${response.status}`);
-			}
-			
-			const data = await response.json();
-			const reviewsData = data.data;
+			// 短评接口实测无需登录（带不带 token 返回完全一致），
+			// 这里强制走匿名请求，把登录态的使用降到最低，避免触发风控。
+			const data = await this.javdbFetch(
+				`/api/v1/movies/${encodeURIComponent(movieId)}/reviews`,
+				{ page: page, sort_by: sortBy, limit: 20 },
+				{ auth: 'never' }
+			);
+
+			const reviewsData = data ? data.data : null;
 			
 			// 缓存结果
 			if (reviewsData) {
@@ -4190,41 +4237,29 @@ static isDetailsPage() {
 			}
 			
 			const code = cachedCodeInfo.code;
-			
-		// 检查是否有已保存的凭据
-		if (!this.hasCredentials()) {
-			// 没有凭据，显示输入弹窗
-			this.showCredentialsModal(() => {
-				// 登录成功后更新齿轮按钮状态
-				if (settingsBtn.updateState) {
-					settingsBtn.updateState();
-				}
-				// 自动获取短评
-				button.click();
-			});
-			return;
-		}			console.log('[ExtraFanart] 获取短评，番号:', code);
+
+			// 只有需要联网搜索时才要求登录：搜索缓存命中时完全不碰登录态，减少登录次数
+			const needSearchRequest = !this.getCachedMovieSearch(code);
+			if (needSearchRequest && !this.hasCredentials()) {
+				// 没有凭据，显示输入弹窗
+				this.showCredentialsModal(() => {
+					// 登录成功后更新齿轮按钮状态
+					if (settingsBtn.updateState) {
+						settingsBtn.updateState();
+					}
+					// 自动获取短评
+					button.click();
+				});
+				return;
+			}
+			console.log('[ExtraFanart] 获取短评，番号:', code);
 			
 			// 显示加载中
 			button.textContent = '加载中...';
 			button.disabled = true;
 			
 			try {
-			// 先登录获取 token
-			const token = await this.javdbLogin();
-			if (!token) {
-				// Token 获取失败，可能凭据过期，提示重新输入
-				this.showCredentialsModal(() => {
-					// 登录成功后更新齿轮按钮状态
-					if (settingsBtn.updateState) {
-						settingsBtn.updateState();
-					}
-					button.click();
-				});
-				return;
-			}				
-                
-                // 搜索影片获取 movie_id
+				// 搜索影片获取 movie_id（内部按需登录）
 				let movieInfo = await this.searchJavdbMovie(code);
 
                 // ============================================================
@@ -4272,6 +4307,16 @@ static isDetailsPage() {
 				this.showReviewsModal(movieInfo, reviewsData);
 				
 		} catch (error) {
+			// 登录态缺失或被服务端拒绝：引导重新输入账号
+			if (error && error.javdbAuthRequired) {
+				this.showCredentialsModal(() => {
+					if (settingsBtn.updateState) {
+						settingsBtn.updateState();
+					}
+					button.click();
+				});
+				return;
+			}
 			console.error('[ExtraFanart] 获取短评失败:', error);
 			this.showToast('获取短评失败');
 		} finally {
