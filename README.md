@@ -4,18 +4,32 @@
 
 ## 📦 包含脚本
 
-### 1. HomeSwiper.js - 首页轮播图
+### 1. HomeSwiper.v2.js - 首页轮播图
 
-为 Emby 首页添加精美的 3D 轮播图，自动展示媒体库精选内容。
+> **版本说明**
+>
+> | 文件 | 版本 | 说明 |
+> |---|---|---|
+> | `HomeSwiper.v2.js` | **v2（推荐）** | 性能 + 视觉重写版：单层主轮播 + 真胶片轨道、`srcset` 按视口取图、自建播放时钟、影院海报排版 |
+> | `HomeSwiper.v1.js` | v1（旧版存档） | 原版脚本，保留用于回滚或对比，不再更新 |
+>
+> 两个文件**二选一**粘贴即可。v2 的配置项与 v1 不兼容（`imageConfig` 已移除），升级时请整体替换，不要只改局部。
+
+为 Emby 首页添加影院质感的轮播图，自动展示媒体库精选内容。
 
 **核心功能：**
-- 🎨 现代化 3D 轮播效果，支持键盘导航
-- 🖼️ 从媒体库随机选取内容，智能图片质量验证
-- 📱 完全响应式设计，移动端友好
-- ⚡ 智能缓存机制，每日自动更新
+- ⏳ 首屏加载态：**只在首次（冷启动）出现**，等第一张主图真正可绘制才揭开（6 秒兜底）；缓存命中时直接上屏，用 64px 低清图铺底，不糊全屏 spinner
+- 🎨 影院海报式排版（宋体大标题 + 暖橘强调色），左下暗角蒙版代替横向黑渐变，切换时不会拖出一条黑带
+- 🎬 电影化转场：新页入画时轻微收束、Ken Burns 奇偶交替运镜、文案分层入场、expo-out 缓动
+- ✨ 质感细节：胶片颗粒、跟随指针的柔光、`04 / 20` 页码指示、按钮高光扫过、进度条发光端点
+- 🖼️ 从媒体库随机选取内容，智能图片质量验证（结果本地缓存，不重复校验）
+- 📱 完全响应式设计，移动端自动切换为竖版海报
+- ⚡ 智能缓存机制，每日自动更新；图片按视口生成 `srcset`，不下载多余尺寸
+- 🎞️ 底部胶片轨道，悬停预览、点击直达
 - 🎬 直接播放或查看详情
 - 🔄 手动刷新按钮
 - 🎲 **支持指定媒体库ID**，精准控制内容来源
+- ♿ 支持键盘导航、屏幕阅读器，遵循 `prefers-reduced-motion`（自动关闭颗粒以外的全部动效与光晕）
 
 ### 2. extrafanart&trailers.js - 剧照与预告片增强
 
@@ -139,7 +153,8 @@
 ```
 Emby.CustomCssJS 管理界面
 ├── 自定义 JavaScript（粘贴 *.js 文件）
-│   ├── HomeSwiper.js
+│   ├── HomeSwiper.v2.js              （当前版本，推荐）
+│   ├── HomeSwiper.v1.js              （旧版存档，与 v2 二选一）
 │   ├── extrafanart&trailers.js        （Emby ≤ 4.9 使用）
 │   ├── extrafanart&trailers-4.10.js   （Emby ≥ 4.10 使用，与上一个二选一）
 │   ├── DefaultMuteVolume.js
@@ -150,36 +165,49 @@ Emby.CustomCssJS 管理界面
 
 **推荐组合：**
 - 基础组合：`extrafanart&trailers.js` + `DefaultMuteVolume.js`
-- 完整体验：`HomeSwiper.js` + `extrafanart&trailers.js` + `DefaultMuteVolume.js` + `RememberPlaybackSpeed.js` + `HoverGlowEffect.css`
+- 完整体验：`HomeSwiper.v2.js` + `extrafanart&trailers.js` + `DefaultMuteVolume.js` + `RememberPlaybackSpeed.js` + `HoverGlowEffect.css`
 - 视觉增强：`extrafanart&trailers.js` + `HoverGlowEffect.css`（卡片视觉效果很棒）
 
 ## 📖 详细使用指南
 
-### HomeSwiper.js - 首页轮播图
+### HomeSwiper.v2.js - 首页轮播图（v2）
 
 **基本使用：**
-访问 Emby 首页即可看到轮播图，支持以下操作：
-- 点击"PLAY"直接播放，点击"MORE"查看详情
-- 右下角刷新按钮手动更新内容
-- 左右箭头或键盘方向键切换
+访问 Emby 首页即可看到占满首屏的轮播图，支持以下操作：
+- 点击「播放」直接播放，点击「详情」查看条目详情
+- 右上角刷新按钮手动换一批内容
+- 左右箭头、键盘方向键、底部胶片轨道均可切换
+- 支持连续快速点击切换（不等动画结束即可点下一次）
+- 悬停胶片轨道 0.4 秒后跳转，避免鼠标划过误触
+- 鼠标悬停画面暂停自动播放，移开继续（从暂停处接着走，不重新计时）
 
-**配置选项（脚本开头第3-7行）：**
+> 自动播放不依赖 Swiper 的 autoplay 模块，而是脚本自带的单一时钟：
+> 进度条与切页动作读同一个 elapsed，不会出现「进度条停了 / 播放还在跑」的错位。
+> 悬停暂停只在指针确实离开后解除，离开事件丢失时会在 3 秒内自愈。
+
+**配置选项（脚本内 `start()` 开头的可调参数）：**
 
 ```javascript
 // 指定媒体库ID（留空表示从所有媒体库随机获取）
 this.targetLibraryIds = [];
 
-// 显示数量
-this.showItemNum = 25;
+// 显示数量（同时影响首屏流量，建议 12~20）
+this.showItemNum = 20;
 
-// 图片质量配置
-this.imageConfig = {
-    minWidth: 1500,           // 最小宽度（低于此值的图片会被过滤）
-    coverMaxWidth: 99999,     // 封面最大宽度
-    logoMaxWidth: 500,        // Logo最大宽度
-    backdropMaxWidth: 99999   // 背景图最大宽度
-};
+// 背景图视为「高清」的最小宽度
+this.minImageWidth = 1500;
+
+// 图片尺寸校验并发数（内网可调高，公网建议 4~6）
+this.validateConcurrency = 6;
+
+// 自动播放间隔 / 切换时长（毫秒）
+this.autoplayDelay = 6000;
+this.slideSpeed = 700;
 ```
+
+> 轮播高度默认 `100dvh`（占满首屏），由 `.section00` 的 `height` 控制，可在 CSS 里改成固定值或比例。
+> 旧版的 `imageConfig`（`coverMaxWidth` / `logoMaxWidth` / `backdropMaxWidth`）已移除，
+> 现在所有图片都会按视口自动生成 `srcset`，由浏览器挑选合适的尺寸。
 
 **如何获取媒体库ID：**
 
