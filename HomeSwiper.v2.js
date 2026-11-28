@@ -16,6 +16,9 @@
  *   8. 事件全部委托，移除内联 onclick，文本统一转义
  *   9. 补齐 aria / 键盘 / prefers-reduced-motion / :focus-visible
  *  10. 加载遮罩加硬超时，加载失败不再永久黑屏
+ *  11. 修正「进出其他页面再回首页，轮播不出来」：挂载判定改为
+ *      「当前 home 视图里是否已有 root」，不再用 document.contains(root)
+ *      ——旧首页只是被隐藏，它的 root 仍连着文档，会被误判成已挂载
  * ========================================================================== */
 
 class CommonUtils {
@@ -93,6 +96,9 @@ class HomeSwiper {
 		this.hero = null;           // 主轮播实例
 		this.rail = null;           // 胶片轨道实例
 		this.root = null;           // 轮播根节点
+		this.rootView = null;       // 该根节点所在的 home 视图（判断是否已挂载只认它）
+		this.mounting = false;      // 是否正在挂载
+		this._pendingMountView = null; // 挂载途中又进来的视图请求，本轮结束后补挂
 		this.Alldata = [];          // 兼容旧结构：[{ data: items, Id: 0 }]
 		this.itemMap = new Map();   // id -> item
 		this.imgCache = {};         // id -> { t: tag, ok: 0|1 }
@@ -1267,17 +1273,23 @@ class HomeSwiper {
 			return;
 		}
 
-		if (e.detail.isRestored) {
-			this.resume();
-			this.setTitle();
-			return;
-		}
-
 		// 正常情况事件由 view 元素派发；某些插件会直接在 document 上派发，
 		// 此时回退到当前 HomeView，避免整段逻辑静默失效
 		const target = e.target;
 		const view = (target && target.nodeType === 1) ? target : this.findHomeView();
 		if (!view) return;
+
+		// 恢复的是缓存视图：只有当这个视图里确实还挂着自己的 root 才叫「已挂载」；
+		// 视图被重建过、内容被清空时只 resume 会留下一片空白，必须重新挂载
+		if (e.detail.isRestored) {
+			if (this.root && this.rootView === view && view.contains(this.root)) {
+				this.resume();
+				this.setTitle();
+				return;
+			}
+			await this.mount(view);
+			return;
+		}
 
 		await this.mount(view);
 	}
@@ -1335,11 +1347,26 @@ class HomeSwiper {
 
 	static async mount(view) {
 		if (!view || view.nodeType !== 1) return;
-		if (this.root && document.contains(this.root)) {
+
+		/* 「已挂载」只能按「当前这个 home 视图里有没有自己的 root」判断。
+		   Emby 的视图容器是 3 个轮转槽位：切走的首页只是被加上 hide，
+		   DOM（连同上一轮插入的 .hs-root）仍连着 document，直到该槽位被下一次
+		   导航复用才 replaceChild 掉。所以 document.contains(this.root) 会误报：
+		   点回首页时当前新视图其实是空的，这里却直接 return —— 轮播整块消失。
+		   再点一次首页时旧槽位被回收、旧 root 一并移除，于是又能挂上，
+		   表现出来就是「重试一次就好了」。 */
+		if (this.root && this.rootView === view && view.contains(this.root)) {
 			this.resume();
+			this.setTitle();
 			return;
 		}
-		if (this.mounting) return;
+
+		if (this.mounting) {
+			// 正在挂载中：记下最新请求，等这一轮结束再按最新视图补挂，
+			// 不能像以前那样直接丢弃（丢弃后没有任何人重试）
+			this._pendingMountView = view;
+			return;
+		}
 		this.mounting = true;
 
 		CommonUtils.cleanCacheEveryDay();
@@ -1364,10 +1391,15 @@ class HomeSwiper {
 			this.Alldata = data;
 			this.itemMap = new Map(items.map((it) => [String(it.Id), it]));
 
+			// 走到这里说明当前视图里没有可用的 root，旧的那份属于已隐藏的废弃页面：
+			// 先销毁实例、把节点摘掉，避免 Swiper 监听和看不见的 DOM 持续堆积
+			this.disposeRoot();
+
 			const root = this.buildBanner(data);
 			insertPoint.parentNode.insertBefore(root, insertPoint);
 
 			this.root = root;
+			this.rootView = view;
 			this.mounted = true;
 			this.initSwiper(root);
 			this.initEvent(root);
@@ -1380,7 +1412,22 @@ class HomeSwiper {
 			this.mounting = false;
 			// 注意：这里不再直接 hideSplash —— 要等首张主图真正可绘制
 			this.settleSplash();
+
+			// 挂载期间又有新的视图请求进来：按最新的那个再补一次
+			const pending = this._pendingMountView;
+			this._pendingMountView = null;
+			if (pending && pending !== view && pending.isConnected) this.mount(pending);
 		}
+	}
+
+	/* 丢弃上一轮的 root（含 Swiper 实例）。调用方必须已确认当前视图里没有它。 */
+	static disposeRoot() {
+		if (!this.root) return;
+		try { this.destroyCarousel(); } catch (e) { /* ignore */ }
+		try { if (this.root.parentNode) this.root.remove(); } catch (e) { /* ignore */ }
+		this.root = null;
+		this.rootView = null;
+		this.mounted = false;
 	}
 
 	static teardownStyles() {
