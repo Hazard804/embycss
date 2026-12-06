@@ -123,13 +123,37 @@
 
 ### 前置要求
 
-这些脚本需要配合 [Emby.CustomCssJS](https://github.com/Shurelol/Emby.CustomCssJS) 程序使用。
+这些脚本需要配合 [Emby.CustomCssJS](https://github.com/Hazard804/Emby.CustomCssJS) 插件使用。
+
+> **建议安装本仓库维护的 fork 版本**：[Hazard804/Emby.CustomCssJS/releases/latest](https://github.com/Hazard804/Emby.CustomCssJS/releases/latest)
+>
+> 上游 `Shurelol/Emby.CustomCssJS` 最后一次提交在 2025 年 2 月，之后长期停滞，仍基于 4.8 SDK、未适配 Emby 4.10；fork 版本针对 4.10 重做了构建、注入与下发链路，本仓库的脚本在它上面表现更稳定。
+>
+> | | 上游版本 | 本 fork |
+> |---|---|---|
+> | 构建 SDK | `4.8.0.24-beta` | `4.10.0.24-beta`（兼容 4.8 / 4.9 / 4.10） |
+> | 插件升级后 | 前端模块只在首次写入，客户端继续加载旧 JS，改了也不生效 | 文件名带版本 + 内容哈希，升级立即生效，不再被 12h 浏览器缓存 / 24h 反代缓存挡住 |
+> | 注入失败 | 静默跳过，日志里没有任何记录 | 写入 `embyserver.txt`，带路径与锚点，可定位 |
+> | 写 `app.js` | 直接覆盖，写一半进程被杀会导致 Web UI 白屏 | 临时文件 + 原子替换，首次修改前自动备份 |
+> | 登录时下发 | 每次全量下发全部脚本（实测约 981 KB） | 清单约 1 KB + 按需拉取，脚本未变更时走浏览器缓存 |
+> | 脚本改名 | 用户已保存的开关全部失效 | 按脚本 id 记忆，改名不影响用户开关 |
+> | 脚本管理 | 仅增删改 | 增加上移/下移排序、导出/导入 JSON |
+> | 报错定位 | 堆栈全是 `anonymous` | 带 `//# sourceURL`，可直接定位到脚本名 |
+>
+> 已经装过上游版本的，直接用新 DLL 覆盖即可平滑升级：历史注入会被自动清理，旧的 `modules/CustomCssJS.js` 保留不影响。
 
 ### 安装步骤
 
-1. **安装 Emby.CustomCssJS**
-   - 访问 https://github.com/Shurelol/Emby.CustomCssJS
-   - 按照说明安装该插件到您的 Emby 服务器
+1. **安装 Emby.CustomCssJS（推荐 fork 版）**
+   - 打开 https://github.com/Hazard804/Emby.CustomCssJS/releases/latest
+   - 下载 `Emby.CustomCssJS.dll`，覆盖到 Emby 的 `programdata/plugins`（Windows 默认 `%APPDATA%\Emby-Server\programdata\plugins`，Docker 为 `/config/plugins`）
+   - 重启 Emby。插件启动时会自动把前端模块写入 `dashboard-ui/modules` 并注入 `app.js`，**不需要手工修改任何前端文件**
+   - 从上游版本升级的，建议先备份 `Emby.CustomCssJS.xml`：首次启动会为已有脚本补齐 `id` 并重写一次配置，日志出现 `Assigned missing script ids` 即正常
+   - Docker 一键安装 / 升级：
+
+     ```bash
+     wget -O script.sh --no-check-certificate https://raw.githubusercontent.com/Hazard804/Emby.CustomCssJS/main/src/script.sh && bash script.sh
+     ```
 
 2. **获取脚本/样式**
    - 访问本仓库，选择需要的脚本
@@ -480,7 +504,7 @@ transition: transform 0.25s cubic-bezier(0.175, 0.885, 0.32, 1.275), ...
 ## 🙏 鸣谢
 
 - **轮播图脚本** 源自 [Nolovenodie/emby-crx](https://github.com/Nolovenodie/emby-crx) 项目
-- **脚本加载器** 使用 [Shurelol/Emby.CustomCssJS](https://github.com/Shurelol/Emby.CustomCssJS)
+- **脚本加载器** 使用 [Emby.CustomCssJS](https://github.com/Hazard804/Emby.CustomCssJS)（fork 自 [Shurelol/Emby.CustomCssJS](https://github.com/Shurelol/Emby.CustomCssJS)，已适配 Emby 4.10）
 - 使用了 [Swiper](https://swiperjs.com/) 轮播组件库
 
 ## 🔧 兼容性
@@ -488,6 +512,7 @@ transition: transform 0.25s cubic-bezier(0.175, 0.885, 0.32, 1.275), ...
 - ✅ Emby 服务器 4.x
   - Emby **4.10.x 及以上**：请使用 `extrafanart&trailers-4.10.js`
   - Emby **4.9.x 及以下**：请使用 `extrafanart&trailers.js`
+- ✅ 插件：[Hazard804/Emby.CustomCssJS](https://github.com/Hazard804/Emby.CustomCssJS/releases/latest) fork 版本（构建于 4.10 SDK，兼容 Emby 4.8 / 4.9 / 4.10）
 - ✅ 现代浏览器（Chrome, Firefox, Edge, Safari）
 - ✅ Emby 桌面客户端
 - ✅ 移动端浏览器
@@ -514,7 +539,7 @@ transition: transform 0.25s cubic-bezier(0.175, 0.885, 0.32, 1.275), ...
 
 ### 使用注意事项
 
-1. ✅ **安装要求**：必须配合 Emby.CustomCssJS 使用
+1. ✅ **安装要求**：必须配合 Emby.CustomCssJS 使用，推荐 [本仓库的 fork 版本](https://github.com/Hazard804/Emby.CustomCssJS/releases/latest)
 2. 🔄 **缓存机制**：轮播图每天自动更新，JavDB短评缓存24小时
 3. 💾 **本地存储**：音量、播放速度、JavDB凭据都存储在浏览器本地
 4. 🖥️ **桌面优先**：悬停预告片仅在非触摸设备启用
@@ -546,7 +571,8 @@ MIT License
 ## 🔗 相关链接
 
 - [Emby 官网](https://emby.media/)
-- [Emby.CustomCssJS](https://github.com/Shurelol/Emby.CustomCssJS)
+- [Emby.CustomCssJS（fork，推荐）](https://github.com/Hazard804/Emby.CustomCssJS)
+- [上游仓库 Shurelol/Emby.CustomCssJS](https://github.com/Shurelol/Emby.CustomCssJS)
 - [emby-crx](https://github.com/Nolovenodie/emby-crx)
 - [Swiper](https://swiperjs.com/)
 
