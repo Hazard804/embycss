@@ -62,7 +62,11 @@ class HomeSwiper {
 		this.__booted = true;
 
 		/* ---- 可调参数 ---- */
-		// 指定媒体库 ID；留空数组 [] 表示所有启用的媒体库
+		/* 指定媒体库。留空 [] 表示所有启用的媒体库。
+		   推荐写法：this.targetLibraryIds = ['媒体库Id', '媒体库Guid'];
+		   也接受数组/字符串混写、逗号分隔，以及 parentId / parentLibraryId /
+		   libraryIds 这几个别名变量（很多人在别处看到 parentId 就直接改名了，
+		   变量名一换就没人读，筛选会静默退回全库 —— 这里一并收进来） */
 		this.targetLibraryIds = [];
 		// 轮播条目数（直接影响首屏流量，建议 12~20）
 		this.showItemNum = 20;
@@ -113,11 +117,29 @@ class HomeSwiper {
 		this.reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
 		const uid = this.uid();
-		this.cacheKey = 'CACHE|hs|items|' + uid;
+		// 缓存键带上筛选签名：改了 targetLibraryIds 之后普通的刷新页面（F5）
+		// 也会自动作废旧缓存，不必再手动点「换一批」
+		const scope = this.resolveLibraryIds().join(',') || 'all';
+		this.cacheKey = 'CACHE|hs|items|' + uid + '|' + scope;
 		this.imgCacheKey = 'CACHE|hs|imgv|' + uid;
+		// 旧版缓存键没有筛选签名，留着也不会再被读到，顺手清掉
+		try { localStorage.removeItem('CACHE|hs|items|' + uid); } catch (e) { /* ignore */ }
 
 		this.user = this.readUser();
 		this.imgCache = this.storeGet(this.imgCacheKey, {}) || {};
+
+		/* 控制台核对用：HomeSwiperLibs() 打印当前用户可见的媒体库 Id / Guid，
+		   直接抄进 targetLibraryIds 即可 */
+		try {
+			window.HomeSwiperLibs = () => ApiClient.getUserViews({}, ApiClient.getCurrentUserId())
+				.then((res) => (res && res.Items) || [])
+				.then((list) => {
+					const rows = list.map((l) => ({ Name: l.Name, Id: l.Id, Guid: l.Guid || '' }));
+					if (console.table) console.table(rows);
+					else console.log(rows);
+					return rows;
+				});
+		} catch (e) { /* ignore */ }
 
 		this.SwiperCss = `
 		/**
@@ -1586,6 +1608,29 @@ class HomeSwiper {
 
 	/* ═══════════════════════ 数据 ═══════════════════════ */
 
+	/* 把各种写法归一成一个去重的 Id 列表：
+	   数组 / 单个字符串 / 逗号或空格分隔的字符串，外加 parentId、
+	   parentLibraryId、libraryIds 三个别名变量。 */
+	static resolveLibraryIds() {
+		const groups = [this.targetLibraryIds, this.parentId, this.parentLibraryId, this.libraryIds];
+		const out = [];
+		for (let i = 0; i < groups.length; i++) {
+			const g = groups[i];
+			if (g === null || g === undefined || g === '') continue;
+			const arr = Array.isArray(g) ? g : [g];
+			for (let j = 0; j < arr.length; j++) {
+				const v = arr[j];
+				if (v === null || v === undefined) continue;
+				const parts = String(v).split(/[\s,;]+/);
+				for (let k = 0; k < parts.length; k++) {
+					const t = parts[k].trim();
+					if (t && out.indexOf(t) === -1) out.push(t);
+				}
+			}
+		}
+		return out;
+	}
+
 	static async getLibItems(refreshFlag) {
 		if (!refreshFlag) {
 			const cached = this.storeGet(this.cacheKey, null);
@@ -1622,14 +1667,33 @@ class HomeSwiper {
 			? libs
 			: libs.filter((l) => (policy.EnabledFolders || []).indexOf(l.Guid) > -1);
 
-		const targets = (this.targetLibraryIds || []).length
-			? allowed.filter((l) => this.targetLibraryIds.indexOf(l.Id) > -1 || this.targetLibraryIds.indexOf(l.Guid) > -1)
+		const want = this.resolveLibraryIds();
+		const targets = want.length
+			? allowed.filter((l) => want.indexOf(l.Id) > -1 || (l.Guid && want.indexOf(l.Guid) > -1))
 			: [];
 
 		if (targets.length) {
+			console.info('[HomeSwiper] 媒体库筛选生效：' +
+				targets.map((l) => l.Name + '(' + l.Id + ')').join('、') +
+				(want.length > targets.length ? '；其余 ' + (want.length - targets.length) + ' 个配置值未匹配' : ''));
 			const per = Math.ceil(this.showItemNum / targets.length);
 			const chunks = await Promise.all(targets.map((lib) => this.collectForLibrary(lib, per)));
 			return this.shuffle([].concat.apply([], chunks)).slice(0, this.showItemNum);
+		}
+
+		/* 配了值却一个都没命中：以前这里直接静默退回全库，表现就是
+		   「填了 parentId 还是所有媒体库的内容」。现在必须把候选清单打出来，
+		   方便一眼看出是 Id 填错、变量名填错，还是这个库对当前用户不可见。 */
+		if (want.length) {
+			console.warn(
+				'[HomeSwiper] 媒体库筛选未命中，本次退回全部媒体库。\n' +
+				'  当前配置值：' + JSON.stringify(want) + '\n' +
+				'  当前用户可见媒体库（把 Id 或 Guid 填进 targetLibraryIds 即可）：\n' +
+				allowed.map((l) => '   · ' + l.Name + '  Id=' + l.Id + (l.Guid ? '  Guid=' + l.Guid : '')).join('\n') + '\n' +
+				'  提示：控制台执行 HomeSwiperLibs() 可随时打印这张表。'
+			);
+		} else {
+			console.info('[HomeSwiper] 媒体库筛选：未配置，从所有媒体库取');
 		}
 
 		return this.collectGlobal(this.showItemNum);

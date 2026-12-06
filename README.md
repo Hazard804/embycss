@@ -211,12 +211,19 @@ this.slideSpeed = 700;
 
 **如何获取媒体库ID：**
 
-在 Emby 首页按 `F12` 打开开发者工具，在控制台执行：
+在 Emby 首页按 `F12` 打开开发者工具，在控制台执行 `HomeSwiperLibs()`，
+会直接打印当前用户可见媒体库的 `Name` / `Id` / `Guid`（脚本事先挂了这个小助手）。
+手动查也可以：
 ```javascript
 ApiClient.getUserViews({}, ApiClient.getCurrentUserId()).then(data => {
     data.Items.forEach(lib => console.log(`${lib.Name}: ${lib.Id}`));
 });
 ```
+
+> 筛选器做了三件事，避免「填了却没生效」：`targetLibraryIds` 同时接受数组、
+> 单个字符串、逗号分隔，以及 `parentId` / `parentLibraryId` / `libraryIds` 三个别名变量；
+> 一个都没匹配上时会在控制台打印 `[HomeSwiper] 媒体库筛选未命中` 并列出全部候选 Id；
+> 缓存键带筛选签名，改完配置直接 F5 就会重新拉取，不必手动点「换一批」。
 
 **配置示例：**
 ```javascript
