@@ -330,18 +330,22 @@ class HomeSwiper {
 		/* ── 3.5 氛围层：光标光晕 + 胶片颗粒 ──────────────────────────── */
 
 		/* 跟随指针的暖光。用 transform 位移 + lerp 缓动，全程只走合成层；
-		   颜色很淡，压在文字上只会提亮几个百分点，不影响可读性 */
+		   压在文字上只是提亮，不影响可读性。
+		   注意：screen 混合在亮画面上几乎没有可见增益（实测亮底 +2~4 级、
+		   暗底 +17 级），所以内圈给了 .18 才稳得住；这仍是纯合成操作，
+		   不产生额外绘制，想更淡只调这两个 alpha 即可。 */
 		.hs-glow {
 			position: absolute;
 			top: 0;
 			left: 0;
 			z-index: 2;
-			width: min(58vw, 680px);
-			height: min(58vw, 680px);
+			width: min(62vw, 720px);
+			height: min(62vw, 720px);
 			border-radius: 50%;
 			background: radial-gradient(circle,
-				rgba(255, 186, 148, .12) 0%,
-				rgba(255, 120, 74, .05) 46%,
+				rgba(255, 196, 158, .18) 0%,
+				rgba(255, 140, 94, .085) 40%,
+				rgba(255, 108, 62, .03) 58%,
 				transparent 74%);
 			mix-blend-mode: screen;
 			opacity: 0;
@@ -1235,6 +1239,7 @@ class HomeSwiper {
 			if (e.pointerType !== 'mouse') return;
 			if (e.relatedTarget) return;   // 只是换了个元素，没离开页面
 			this.setReason('hover', false);
+			this.hideGlow();
 		}, { passive: true });
 
 		/* 指针活动记录。这份数据是「离开事件丢失」时的唯一旁证：
@@ -1258,7 +1263,10 @@ class HomeSwiper {
 
 		/* 窗口失焦（点到任务栏、切到别的应用）时指针必然已不在画面上。
 		   只绑一次：换一批会重建 root，放进 initEvent 会让监听在 window 上堆积。 */
-		window.addEventListener('blur', () => this.setReason('hover', false), { passive: true });
+		window.addEventListener('blur', () => {
+			this.setReason('hover', false);
+			this.hideGlow();
+		}, { passive: true });
 
 		this.startCssJsWatch();
 		// 首帧先探一次，避免插件加载顺序问题
@@ -2120,14 +2128,31 @@ class HomeSwiper {
 	}
 
 	/* 跟随指针的柔光。lerp 缓动 + 单个 rAF 循环，只写 transform；
-	   低端设备、触摸设备、减弱动效环境一律不启用 */
+	   减弱动效、触摸设备一律不启用。
+	   性能兜底只留 <=2 核：这层是一次合成位移 + 一张渐变，
+	   原先 <=4 的阈值会让大量普通台式机/笔记本直接被判成「不配拥有光晕」 */
 	static initGlow(root) {
-		if (this.reduceMotion) return;
-		if (!window.matchMedia || !window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
-		if (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) return;
+		/* 每次挂载都会走一遍这里，提示只打一次，避免来回切页把控制台刷满 */
+		const notice = (why) => {
+			if (this._glowNotice === why) return;
+			this._glowNotice = why;
+			console.info('[HomeSwiper] 指针光晕未启用：' + why);
+		};
+
+		if (this.reduceMotion) { notice('系统开启了「减弱动效」'); return; }
+		if (!window.matchMedia || !window.matchMedia('(hover: hover) and (pointer: fine)').matches) {
+			notice('当前设备不是精确指针（鼠标）环境');
+			return;
+		}
+		if (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2) {
+			notice('CPU 线程数 <= 2');
+			return;
+		}
 
 		const glow = root.querySelector('.hs-glow');
 		if (!glow) return;
+		// 同一节点重复初始化会叠出两套监听和两个 rAF 循环，互相抢写 transform
+		if (root.__hsGlowOff) return;
 
 		let raf = 0;
 		let size = 0;
@@ -2137,9 +2162,16 @@ class HomeSwiper {
 		let cy = 0;
 		let tracking = false;
 
+		/* 尺寸随视口变（width: min(62vw, ...)），每次重新进场都要重量一次，
+		   否则窗口缩放后光晕圆心会整体偏移半个差值 */
+		const measure = () => {
+			const w = glow.offsetWidth;
+			if (w > 0) size = w;
+			else if (!size) size = 520;
+		};
+
 		const step = () => {
 			const r = root.getBoundingClientRect();
-			if (!size) size = glow.offsetWidth || 520;
 			const tx = px - r.left;
 			const ty = py - r.top;
 			cx += (tx - cx) * 0.14;
@@ -2161,14 +2193,16 @@ class HomeSwiper {
 				raf = 0;
 			}
 		};
-		// 交给外部复用：暂停判定为「指针不在画面上」时，光效必须同步收掉，
+		// 交给外部复用：指针确认离开画面时，光效要同步收掉，
 		// 否则它会一直停在离开时的位置，看起来像卡在边缘
 		root.__hsGlowOff = off;
 
 		root.addEventListener('pointermove', (e) => {
+			if (e.pointerType && e.pointerType !== 'mouse') return;
 			px = e.clientX;
 			py = e.clientY;
 			if (!tracking) {
+				measure();
 				const r = root.getBoundingClientRect();
 				cx = px - r.left;
 				cy = py - r.top;
@@ -2276,8 +2310,11 @@ class HomeSwiper {
 		// 恢复计时时丢掉「上一帧」的时间戳，避免把暂停期间的间隔一次性算进去
 		ap.last = 0;
 
-		// 光效和暂停状态共用同一个判据：暂停解除 = 指针确实不在画面上了
-		if (reason === 'hover' && !on) this.hideGlow();
+		/* 光效不再跟着暂停状态走。
+		   暂停的 hover 原因会被巡检在「静止 3s」「静止贴边」时清掉，
+		   而这两种情况指针其实还停在画面上：原先在这里调 hideGlow()，
+		   结果是鼠标一停下来光晕就整个消失，看起来就是「光晕没了」。
+		   光晕的开关只认真正的指针事件（pointerleave / 离开窗口 / 失焦）。 */
 
 		this.setPausedUI(ap.reasons.size > 0);
 
