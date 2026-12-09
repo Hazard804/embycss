@@ -80,6 +80,8 @@ class ExtraFanart {
 		
 		// JavDB API 相关
 		this.JAVDB_CREDENTIALS_KEY = 'javdb_credentials'; // 加密凭据存储键名
+		// 设备标识：与浏览器 UA 无关，仅用于服务端区分设备（老版本就写死的值）
+		this.JAVDB_DEVICE_UUID = '04b9534d-5118-53de-9f87-2ddded77111e';
 		this.javdbToken = localStorage.getItem('javdb_token') || null;
 		this.javdbTokenExpiry = localStorage.getItem('javdb_token_expiry') || null;
 		this.reviewsModal = null; // 短评弹窗
@@ -3489,6 +3491,14 @@ static isDetailsPage() {
 							<label>密码</label>
 							<input type="password" id="jv-password" placeholder="请输入密码" autocomplete="current-password">
 						</div>
+						<div class="jv-form-group">
+							<label>验证码</label>
+							<div class="jv-captcha-row">
+								<input type="text" id="jv-captcha" placeholder="输入图中 5 位字母" autocomplete="off" spellcheck="false" maxlength="6">
+								<img id="jv-captcha-img" class="jv-captcha-img" alt="验证码" title="点击换一张">
+							</div>
+							<small class="jv-captcha-hint">每次只能试一次，输错会自动换图</small>
+						</div>
 					</div>
 					<div class="jv-credentials-error" style="display:none;"></div>
 				</div>
@@ -3513,6 +3523,8 @@ static isDetailsPage() {
 		const clearBtn = modal.querySelector('.jv-clear-btn');
 		const usernameInput = modal.querySelector('#jv-username');
 		const passwordInput = modal.querySelector('#jv-password');
+		const captchaInput = modal.querySelector('#jv-captcha');
+		const captchaImg = modal.querySelector('#jv-captcha-img');
 		const errorDiv = modal.querySelector('.jv-credentials-error');
 		
 		const closeModal = () => {
@@ -3532,6 +3544,26 @@ static isDetailsPage() {
 			errorDiv.textContent = msg;
 			errorDiv.style.display = 'block';
 		};
+
+		// 验证码：源站 2026-12 起强制。captcha_key 一次性 —— 任何失败都必须换图，
+		// 同一个 key 再提交正确串也会被判 InvalidCaptcha（实测）。
+		let captchaKey = '';
+		const loadCaptcha = async () => {
+			captchaKey = '';
+			captchaImg.removeAttribute('src');
+			captchaImg.classList.add('loading');
+			captchaInput.value = '';
+			const captcha = await this.javdbFetchCaptcha();
+			captchaImg.classList.remove('loading');
+			if (!captcha) {
+				showError('验证码加载失败，点击图片重试');
+				return;
+			}
+			captchaKey = captcha.key;
+			captchaImg.src = captcha.dataUrl;
+		};
+		captchaImg.onclick = () => loadCaptcha();
+		loadCaptcha();
 		
 		closeBtn.onclick = closeModal;
 		backdrop.onclick = closeModal;
@@ -3548,43 +3580,64 @@ static isDetailsPage() {
 			};
 		}
 		
-		// 登录按钮
+		// 登录按钮：账号密码 + 图形验证码
 		loginBtn.onclick = async () => {
 			const username = usernameInput.value.trim();
 			const password = passwordInput.value;
-			
+			const captcha = captchaInput.value.trim();
+
 			if (!username || !password) {
 				showError('请输入用户名和密码');
 				return;
 			}
-			
+			if (!captchaKey) {
+				showError('验证码未加载，请点击图片重试');
+				return;
+			}
+			if (!captcha) {
+				showError('请输入验证码');
+				return;
+			}
+
 			loginBtn.textContent = '验证中...';
 			loginBtn.disabled = true;
+			captchaInput.disabled = true;
 			errorDiv.style.display = 'none';
-			
+
 			try {
-				// 尝试登录验证
-				const token = await this.javdbLoginWithCredentials(username, password);
-				if (token) {
-					// 登录成功，保存凭据
+				const result = await this.javdbLoginWithCredentials(username, password, { key: captchaKey, text: captcha });
+				if (result.token) {
 					this.saveCredentials(username, password);
 					this.showToast('登录成功');
 					closeModal();
-					// 回调成功
 					if (onSuccess) onSuccess();
-				} else {
-					showError('登录失败，请检查用户名和密码');
+					return;
 				}
+				if (result.action === 'InvalidCaptcha') {
+					showError('验证码错误，已换一张，请重新输入');
+				} else {
+					showError(result.message || '登录失败，请检查用户名和密码');
+				}
+				// captcha_key 已消耗：无论哪种失败都换图
+				await loadCaptcha();
 			} catch (error) {
 				showError('登录失败: ' + (error.message || '网络错误'));
+				await loadCaptcha();
 			} finally {
 				loginBtn.textContent = '登录并保存';
 				loginBtn.disabled = false;
+				captchaInput.disabled = false;
 			}
 		};
-		
+
 		// 回车提交
 		passwordInput.addEventListener('keydown', (e) => {
+			if (e.key === 'Enter') {
+				loginBtn.click();
+			}
+		});
+
+		captchaInput.addEventListener('keydown', (e) => {
 			if (e.key === 'Enter') {
 				loginBtn.click();
 			}
@@ -3598,13 +3651,34 @@ static isDetailsPage() {
 	}
 	
 	// 使用指定凭据登录（用于验证）
-	static async javdbLoginWithCredentials(username, password) {
+	// 取一张登录验证码：POST /api/v1/auth/captcha → { key, dataUrl }
+	// 源站 2026-12-09 起登录强制图形验证码；captcha_key 一次性，用过即废。
+	static async javdbFetchCaptcha() {
 		try {
-			const url = 'https://jdforrepam.com/api/v1/sessions';
+			const response = await fetch('https://jdforrepam.com/api/v1/auth/captcha', {
+				method: 'POST',
+				headers: { 'jdSignature': this.generateJavdbSignature() }
+			});
+			if (!response.ok) return null;
+			const data = await response.json();
+			const payload = data && data.data;
+			if (!payload || !payload.captcha_key || !payload.image) return null;
+			return { key: payload.captcha_key, dataUrl: `data:image/gif;base64,${payload.image}` };
+		} catch (error) {
+			console.error('[ExtraFanart] 获取 JavDB 验证码失败:', error);
+			return null;
+		}
+	}
+
+	// 使用指定凭据 + 验证码登录。返回 { token, action, message }：
+	// action 是源站的枚举（InvalidCaptcha / NonExistentUser / BannedUser…），
+	// 调用方据此区分「验证码错」与「账号密码错」，别笼统报「登录失败」。
+	static async javdbLoginWithCredentials(username, password, captcha = null) {
+		try {
 			const params = new URLSearchParams({
 				username: username,
 				password: password,
-				device_uuid: '04b9534d-5118-53de-9f87-2ddded77111e',
+				device_uuid: this.JAVDB_DEVICE_UUID,
 				device_name: 'Chrome',
 				device_model: 'Browser',
 				platform: 'web',
@@ -3613,40 +3687,45 @@ static isDetailsPage() {
 				app_version_number: '1.9.29',
 				app_channel: 'official'
 			});
-			
-			const response = await fetch(`${url}?${params.toString()}`, {
+			if (captcha && captcha.key && captcha.text) {
+				params.set('captcha_key', captcha.key);
+				params.set('captcha', captcha.text);
+			}
+			const response = await fetch(`https://jdforrepam.com/api/v1/sessions?${params.toString()}`, {
 				method: 'POST',
+				// 注意：User-Agent / Host 是浏览器的禁止头，fetch 会静默丢掉，不写。
 				headers: {
-					'User-Agent': 'Dart/3.5 (dart:io)',
 					'Accept-Language': 'zh-TW',
 					'jdSignature': this.generateJavdbSignature()
 				}
 			});
-			
-			if (!response.ok) {
-				return null;
+			let data = null;
+			try {
+				data = await response.json();
+			} catch (err) {
+				data = null;
 			}
-			
-			const data = await response.json();
-			if (data.data && data.data.token) {
-				this.javdbToken = data.data.token;
+			if (!data) {
+				return { token: null, action: 'HttpError', message: `HTTP ${response.status}` };
+			}
+			const payload = data.data || {};
+			if (payload.token) {
+				this.javdbToken = payload.token;
 				const expiry = new Date();
 				expiry.setDate(expiry.getDate() + 30);
 				this.javdbTokenExpiry = expiry.toISOString();
-				
 				localStorage.setItem('javdb_token', this.javdbToken);
 				localStorage.setItem('javdb_token_expiry', this.javdbTokenExpiry);
-				
-				return this.javdbToken;
+				return { token: payload.token, action: null, message: '' };
 			}
-			
-			return null;
+			return { token: null, action: data.action || 'LoginFailed', message: data.message || '' };
 		} catch (error) {
 			console.error('[ExtraFanart] JavDB 登录失败:', error);
-			return null;
+			return { token: null, action: 'NetworkError', message: error.message || '网络错误' };
 		}
 	}
-	
+
+
 	// 加载 JavDB 缓存
 	static loadJavdbCache() {
 		try {
@@ -3979,7 +4058,8 @@ static isDetailsPage() {
 	
 	// JavDB 登录获取 Token（使用已保存的凭据）
 	static async javdbLogin() {
-		// 检查 token 是否有效
+		// 只认缓存 token：登录现在必须过图形验证码，无法在后台静默完成
+		// （旧实现在这里用保存的凭据直接登录，2026-12 之后必然失败）。
 		if (this.javdbToken && this.javdbTokenExpiry) {
 			const expiry = new Date(this.javdbTokenExpiry);
 			if (expiry > new Date()) {
@@ -3987,21 +4067,17 @@ static isDetailsPage() {
 				return this.javdbToken;
 			}
 		}
-		
-		// 获取已保存的凭据
-		const credentials = this.getCredentials();
-		if (!credentials) {
-			console.log('[ExtraFanart] 没有保存的 JavDB 凭据');
-			return null;
+		// 失效则返回 null，由 javdbFetch 抛 javdbAuthRequired → 调用方弹窗输验证码。
+		if (this.hasCredentials()) {
+			console.log('[ExtraFanart] JavDB 登录态已失效，需要输入验证码重新登录');
 		}
-		
-		// 使用凭据登录
-		return await this.javdbLoginWithCredentials(credentials.username, credentials.password);
+		return null;
 	}
-	
+
 	// JavDB 现在要求所有接口都带登录态：
 	// 未登录时 HTTP 仍返回 200，但响应体是 { success: 0, message: "請登錄帳號" }，
 	// 所以不能只判断 response.ok，必须同时检查 success 字段。
+
 	static isJavdbAuthError(response, data) {
 		if (response && (response.status === 401 || response.status === 403)) {
 			return true;
@@ -5502,6 +5578,37 @@ static isDetailsPage() {
 
 			.jv-form-group input::placeholder {
 				color: rgba(255, 255, 255, 0.4);
+			}
+
+			.jv-captcha-row {
+				display: flex;
+				gap: 10px;
+				align-items: center;
+			}
+
+			.jv-captcha-row input {
+				flex: 1;
+				min-width: 0;
+			}
+
+			.jv-captcha-img {
+				width: 108px;
+				height: 40px;
+				border-radius: 6px;
+				background: #fff;
+				cursor: pointer;
+				object-fit: contain;
+				flex-shrink: 0;
+				transition: opacity 0.2s;
+			}
+
+			.jv-captcha-img.loading {
+				opacity: 0.4;
+			}
+
+			.jv-captcha-hint {
+				font-size: 12px;
+				color: rgba(255, 255, 255, 0.45);
 			}
 
 			.jv-credentials-error {
