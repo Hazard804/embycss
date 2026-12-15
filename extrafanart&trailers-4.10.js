@@ -36,6 +36,17 @@ class ExtraFanart {
 	static _itemDetailsPromise = null;
 	static activeModalClose = null;
 
+	// ===== JavDB V2 设备签名 =====
+	// 源站 2026-12-15 起所有接口（含匿名接口）都要求 X-JD-* 设备签名头，
+	// 旧的 jdSignature 单独发送一律返回 UpgradeRequired（升级版本号也无效）。
+	static JAVDB_API_ORIGIN = 'https://jdforrepam.com';
+	static JAVDB_DEVICE_KEY = 'javdb_device_v2'; // 设备身份 localStorage 键名
+	static JAVDB_V2_KEY_ID = 'zgderkluz0'; // 安卓端 apiKeyIdV2 写死的 Key ID
+	static JAVDB_V2_APP_VERSION = 'official';
+	static JAVDB_V2_APP_VERSION_NUMBER = '1.9.44';
+	static _javdbRegisterPromise = null;
+	static _javdbRegisterRetryAt = 0;
+
 	static isAbortError(error) {
 		return error?.name === 'AbortError' || error?.code === 20;
 	}
@@ -3655,13 +3666,16 @@ static isDetailsPage() {
 	// 源站 2026-12-09 起登录强制图形验证码；captcha_key 一次性，用过即废。
 	static async javdbFetchCaptcha() {
 		try {
-			const response = await fetch('https://jdforrepam.com/api/v1/auth/captcha', {
-				method: 'POST',
-				headers: { 'jdSignature': this.generateJavdbSignature() }
-			});
-			if (!response.ok) return null;
-			const data = await response.json();
-			const payload = data && data.data;
+			const result = await this.javdbSendSigned(
+				'POST',
+				`${this.JAVDB_API_ORIGIN}/api/v1/auth/captcha`,
+				{
+					'Accept-Language': 'zh-TW',
+					'jdSignature': this.generateJavdbSignature()
+				}
+			);
+			if (!result.response.ok) return null;
+			const payload = result.data && result.data.data;
 			if (!payload || !payload.captcha_key || !payload.image) return null;
 			return { key: payload.captcha_key, dataUrl: `data:image/gif;base64,${payload.image}` };
 		} catch (error) {
@@ -3684,27 +3698,26 @@ static isDetailsPage() {
 				platform: 'web',
 				system_version: '1.0',
 				app_version: 'official',
-				app_version_number: '1.9.29',
+				app_version_number: this.JAVDB_V2_APP_VERSION_NUMBER,
 				app_channel: 'official'
 			});
 			if (captcha && captcha.key && captcha.text) {
 				params.set('captcha_key', captcha.key);
 				params.set('captcha', captcha.text);
 			}
-			const response = await fetch(`https://jdforrepam.com/api/v1/sessions?${params.toString()}`, {
-				method: 'POST',
-				// 注意：User-Agent / Host 是浏览器的禁止头，fetch 会静默丢掉，不写。
-				headers: {
+			// 注意：User-Agent / Host 是浏览器的禁止头，fetch 会静默丢掉，不写。
+			// body 为空但声明 multipart：canonical 里 body_hash 固定为 UNSIGNED。
+			const result = await this.javdbSendSigned(
+				'POST',
+				`${this.JAVDB_API_ORIGIN}/api/v1/sessions?${params.toString()}`,
+				{
 					'Accept-Language': 'zh-TW',
-					'jdSignature': this.generateJavdbSignature()
+					'jdSignature': this.generateJavdbSignature(),
+					'Content-Type': 'multipart/form-data; boundary=--dio-boundary-2210433284'
 				}
-			});
-			let data = null;
-			try {
-				data = await response.json();
-			} catch (err) {
-				data = null;
-			}
+			);
+			const response = result.response;
+			const data = result.data;
 			if (!data) {
 				return { token: null, action: 'HttpError', message: `HTTP ${response.status}` };
 			}
@@ -3905,7 +3918,388 @@ static isDetailsPage() {
 		return cached.data;
 	}
 	
-	// 生成 JavDB API 签名
+	// ===== JavDB V2 设备签名实现 =====
+	// 首次匿名 POST /api/v2/devices 注册设备，之后每个请求携带：
+	//   X-JD-Key / X-JD-Device / X-JD-Ts / X-JD-Nonce / X-JD-Sign
+	// X-JD-Sign = HMAC-SHA256(device_secret, canonical)，canonical 固定 8 行：
+	//   JD2 / METHOD / API path / 原始 query / body_hash / ts / nonce / device_id
+	// 注册请求还没有 device_id，末行用 Key ID，签名改用 APK 内嵌密钥算法 apiSignV2。
+	// SHA-256 / HMAC 用纯 JS 实现：Emby 常跑在局域网 HTTP 上，非安全上下文没有 crypto.subtle。
+
+	// 发送一次带 V2 设备签名的请求。设备被源站作废时清本地设备、重新注册并重试一次。
+	static async javdbSendSigned(method, url, headers = {}, body = undefined) {
+		const perform = async () => {
+			const device = await this.javdbEnsureDevice();
+			const sendHeaders = Object.assign({}, headers);
+			if (device) {
+				this.javdbAppendV2Headers(sendHeaders, method, url, body, device);
+			}
+			const response = await fetch(url, { method, headers: sendHeaders, body });
+			let data = null;
+			try {
+				data = await response.json();
+			} catch (err) {
+				data = null;
+			}
+			return { response, data, deviceId: device ? device.device_id : '' };
+		};
+
+		let result = await perform();
+		if (this.javdbObserveV2Payload(result.data, result.deviceId)) {
+			console.warn('[ExtraFanart] JavDB 设备签名被源站拒绝，重新注册设备后重试');
+			result = await perform();
+			this.javdbObserveV2Payload(result.data, result.deviceId);
+		}
+		return result;
+	}
+
+	// 取本地缓存的设备身份；没有就匿名注册一个（并发请求共用一个注册过程）。
+	static async javdbEnsureDevice() {
+		const stored = this.javdbLoadDevice();
+		if (stored) return stored;
+		if (this._javdbRegisterPromise) return this._javdbRegisterPromise;
+		if (Date.now() < this._javdbRegisterRetryAt) return null;
+		this._javdbRegisterPromise = this.javdbRegisterDevice()
+			.then((device) => device)
+			.catch(() => null)
+			.finally(() => { this._javdbRegisterPromise = null; });
+		return this._javdbRegisterPromise;
+	}
+
+	static async javdbRegisterDevice() {
+		const url = `${this.JAVDB_API_ORIGIN}/api/v2/devices`;
+		const body = JSON.stringify({
+			platform: 'android',
+			app_version: this.JAVDB_V2_APP_VERSION,
+			app_version_number: this.JAVDB_V2_APP_VERSION_NUMBER
+		});
+		const bodyHash = this.javdbSha256Hex(body);
+		let clockOffset = 0;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const ts = String(Math.floor(Date.now() / 1000 + clockOffset));
+			const nonce = this.javdbRandomNonce();
+			const canonical = this.javdbBuildDeviceCanonical('POST', url, bodyHash, ts, nonce, this.JAVDB_V2_KEY_ID);
+			const headers = {
+				'X-JD-Key': this.JAVDB_V2_KEY_ID,
+				'X-JD-Ts': ts,
+				'X-JD-Nonce': nonce,
+				'X-JD-Sign': this.javdbApiSignV2(canonical),
+				'Content-Type': 'application/json',
+				'Accept-Language': 'en'
+			};
+			let data = null;
+			try {
+				const response = await fetch(url, { method: 'POST', headers, body });
+				data = await response.json();
+			} catch (error) {
+				console.warn('[ExtraFanart] JavDB 设备签名注册请求异常:', error);
+				break;
+			}
+			if (!data || typeof data !== 'object') break;
+			const payload = data.data && typeof data.data === 'object' ? data.data : {};
+			const serverTime = Number(payload.server_time) || 0;
+			if (data.action === 'ClockSkew' && attempt === 0 && serverTime > 0) {
+				clockOffset = serverTime - Date.now() / 1000;
+				continue;
+			}
+			if ((data.success === 1 || Number(data.success) === 1) && payload.device_id && payload.device_secret) {
+				const device = {
+					device_id: String(payload.device_id),
+					device_secret: String(payload.device_secret),
+					clock_offset: serverTime > 0 ? serverTime - Date.now() / 1000 : 0
+				};
+				this.javdbSaveDevice(device);
+				console.log('[ExtraFanart] JavDB 设备签名注册成功:', device.device_id.slice(0, 20) + '...');
+				return device;
+			}
+			console.warn('[ExtraFanart] JavDB 设备签名注册失败:', data.action || 'invalid_response', data.message || '');
+			break;
+		}
+		// 注册失败后退避 60 秒，期间请求退回仅旧 jdSignature（源站会拒绝，但不至于反复打注册接口）
+		this._javdbRegisterRetryAt = Date.now() + 60 * 1000;
+		return null;
+	}
+
+	static javdbAppendV2Headers(headers, method, url, body, device) {
+		const contentType = headers['Content-Type'] || headers['content-type'] || '';
+		const bodyHash = this.javdbRequestBodyHash(body, contentType);
+		const ts = String(Math.floor(Date.now() / 1000 + (Number(device.clock_offset) || 0)));
+		const nonce = this.javdbRandomNonce();
+		const canonical = this.javdbBuildDeviceCanonical(method, url, bodyHash, ts, nonce, device.device_id);
+		headers['X-JD-Key'] = this.JAVDB_V2_KEY_ID;
+		headers['X-JD-Device'] = device.device_id;
+		headers['X-JD-Ts'] = ts;
+		headers['X-JD-Nonce'] = nonce;
+		headers['X-JD-Sign'] = this.javdbHmacSha256Hex(device.device_secret, canonical);
+	}
+
+	// 与 Python 后端 / APK 一致的 canonical：query 取实际发送 URL 的原始串，避免编码差异。
+	static javdbBuildDeviceCanonical(method, url, bodyHash, ts, nonce, lastField) {
+		const parsed = new URL(url);
+		let path = parsed.pathname || '/';
+		const apiIndex = path.indexOf('/api/');
+		if (apiIndex > 0) path = path.slice(apiIndex);
+		const query = parsed.search ? parsed.search.slice(1) : '';
+		return [
+			'JD2',
+			String(method || 'GET').toUpperCase(),
+			path,
+			query,
+			bodyHash,
+			ts,
+			nonce,
+			lastField
+		].join('\n');
+	}
+
+	static javdbRequestBodyHash(body, contentType) {
+		const normalizedType = String(contentType || '').toLowerCase();
+		if (normalizedType.indexOf('multipart/form-data') !== -1) return 'UNSIGNED';
+		if (typeof FormData !== 'undefined' && body instanceof FormData) return 'UNSIGNED';
+		if (body === undefined || body === null) return this.javdbSha256Hex('');
+		if (typeof body === 'string') return this.javdbSha256Hex(body);
+		if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+			return this.javdbSha256Hex(body.toString());
+		}
+		return this.javdbSha256Hex(String(body));
+	}
+
+	// 吸收响应里的时钟偏移；返回 true 表示设备被作废（已清本地设备，调用方应重注册重试）。
+	static javdbObserveV2Payload(payload, usedDeviceId) {
+		if (!payload || typeof payload !== 'object') return false;
+		const action = String(payload.action || '').trim();
+		const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+		if (action === 'DeviceExpired' || action === 'InvalidSignature') {
+			const stored = this.javdbLoadDevice();
+			if (stored && (!usedDeviceId || stored.device_id === usedDeviceId)) {
+				this.javdbClearDevice();
+				return true;
+			}
+			// 本地设备已被别的并发请求清掉/刷新：本请求用的同样是失效设备，重试一次即可复用新设备
+			return !!usedDeviceId;
+		}
+		const serverTime = Number(data.server_time) || 0;
+		if (serverTime > 0) {
+			const stored = this.javdbLoadDevice();
+			if (stored) {
+				const newOffset = serverTime - Date.now() / 1000;
+				if (Math.abs(newOffset - (Number(stored.clock_offset) || 0)) >= 2) {
+					stored.clock_offset = newOffset;
+					this.javdbSaveDevice(stored);
+				}
+			}
+		}
+		return false;
+	}
+
+	static javdbLoadDevice() {
+		try {
+			const raw = localStorage.getItem(this.JAVDB_DEVICE_KEY);
+			if (!raw) return null;
+			const data = JSON.parse(raw);
+			if (!data || !data.device_id || !data.device_secret) return null;
+			return {
+				device_id: String(data.device_id),
+				device_secret: String(data.device_secret),
+				clock_offset: Number(data.clock_offset) || 0
+			};
+		} catch (error) {
+			return null;
+		}
+	}
+
+	static javdbSaveDevice(device) {
+		try {
+			localStorage.setItem(this.JAVDB_DEVICE_KEY, JSON.stringify({
+				device_id: device.device_id,
+				device_secret: device.device_secret,
+				clock_offset: Number(device.clock_offset) || 0
+			}));
+		} catch (error) {
+			console.warn('[ExtraFanart] 保存 JavDB 设备信息失败:', error);
+		}
+	}
+
+	static javdbClearDevice() {
+		try {
+			localStorage.removeItem(this.JAVDB_DEVICE_KEY);
+		} catch (error) {
+			// 忽略清理失败
+		}
+	}
+
+	static javdbRandomNonce() {
+		const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+		let result = '';
+		if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+			const bytes = new Uint8Array(24);
+			crypto.getRandomValues(bytes);
+			for (let i = 0; i < bytes.length; i++) {
+				result += alphabet[bytes[i] % alphabet.length];
+			}
+			return result;
+		}
+		for (let i = 0; i < 24; i++) {
+			result += alphabet[Math.floor(Math.random() * alphabet.length)];
+		}
+		return result;
+	}
+
+	// APK libsecurity.so apiSignV2：sha256(B || sha256(A || utf8(message)))，盐块来自 1.9.44。
+	static javdbApiSignV2(message) {
+		const blockA = this._javdbSignBlockA || (this._javdbSignBlockA = this.javdbHexToBytes(
+			'5307070e02520e03530e530e04530200005355550052000f0504020004535357' +
+			'53065350000e0300500703040e0e040404040502520706015407500e07045400'
+		));
+		const blockB = this._javdbSignBlockB || (this._javdbSignBlockB = this.javdbHexToBytes(
+			'396d6d6468386469396439646e39686a6a393f3f6a386a656f6e686a6e39393d' +
+			'396c393a6a64696a3a6d696e64646e6e6e6e6f68386d6c6b3e6d3a646d6e3e6a'
+		));
+		const inner = this.javdbSha256Bytes(blockA.concat(this.javdbUtf8Bytes(message)));
+		return this.javdbHex(this.javdbSha256Bytes(blockB.concat(inner)));
+	}
+
+	static javdbHexToBytes(hex) {
+		const bytes = [];
+		for (let i = 0; i < hex.length; i += 2) {
+			bytes.push(parseInt(hex.slice(i, i + 2), 16));
+		}
+		return bytes;
+	}
+
+	static javdbHex(bytes) {
+		let out = '';
+		for (let i = 0; i < bytes.length; i++) {
+			const value = bytes[i] & 0xff;
+			out += (value < 16 ? '0' : '') + value.toString(16);
+		}
+		return out;
+	}
+
+	static javdbHmacSha256Hex(secret, message) {
+		const keyBytes = this.javdbUtf8Bytes(secret);
+		const messageBytes = this.javdbUtf8Bytes(message);
+		const blockSize = 64;
+		let key = keyBytes.slice();
+		if (key.length > blockSize) key = this.javdbSha256Bytes(key);
+		while (key.length < blockSize) key.push(0);
+		const inner = new Array(blockSize + messageBytes.length);
+		for (let i = 0; i < blockSize; i++) inner[i] = key[i] ^ 0x36;
+		for (let i = 0; i < messageBytes.length; i++) inner[blockSize + i] = messageBytes[i];
+		const innerHash = this.javdbSha256Bytes(inner);
+		const outer = new Array(blockSize + innerHash.length);
+		for (let i = 0; i < blockSize; i++) outer[i] = key[i] ^ 0x5c;
+		for (let i = 0; i < innerHash.length; i++) outer[blockSize + i] = innerHash[i];
+		return this.javdbHex(this.javdbSha256Bytes(outer));
+	}
+
+	static javdbSha256Hex(text) {
+		return this.javdbHex(this.javdbSha256Bytes(this.javdbUtf8Bytes(text)));
+	}
+
+	static javdbUtf8Bytes(text) {
+		if (typeof TextEncoder !== 'undefined') {
+			return Array.from(new TextEncoder().encode(String(text)));
+		}
+		const input = String(text);
+		const bytes = [];
+		for (let i = 0; i < input.length; i++) {
+			const code = input.charCodeAt(i);
+			if (code < 0x80) {
+				bytes.push(code);
+			} else if (code < 0x800) {
+				bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+			} else if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+				const next = input.charCodeAt(++i);
+				const point = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+				bytes.push(
+					0xf0 | (point >> 18),
+					0x80 | ((point >> 12) & 0x3f),
+					0x80 | ((point >> 6) & 0x3f),
+					0x80 | (point & 0x3f)
+				);
+			} else {
+				bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+			}
+		}
+		return bytes;
+	}
+
+	static javdbSha256Bytes(input) {
+		const K = this._javdbSha256K || (this._javdbSha256K = [
+			0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+			0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+			0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+			0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+			0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+			0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+			0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+			0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+		]);
+		const bytes = Array.from(input);
+		const bitLength = bytes.length * 8;
+		const paddedLength = ((bytes.length + 9 + 63) >> 6) << 6;
+		const data = new Array(paddedLength).fill(0);
+		for (let i = 0; i < bytes.length; i++) data[i] = bytes[i] & 0xff;
+		data[bytes.length] = 0x80;
+		const high = Math.floor(bitLength / 0x100000000);
+		const low = bitLength >>> 0;
+		data[paddedLength - 8] = (high >>> 24) & 0xff;
+		data[paddedLength - 7] = (high >>> 16) & 0xff;
+		data[paddedLength - 6] = (high >>> 8) & 0xff;
+		data[paddedLength - 5] = high & 0xff;
+		data[paddedLength - 4] = (low >>> 24) & 0xff;
+		data[paddedLength - 3] = (low >>> 16) & 0xff;
+		data[paddedLength - 2] = (low >>> 8) & 0xff;
+		data[paddedLength - 1] = low & 0xff;
+
+		let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+		let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+		const w = new Array(64);
+		for (let offset = 0; offset < paddedLength; offset += 64) {
+			for (let i = 0; i < 16; i++) {
+				const j = offset + i * 4;
+				w[i] = ((data[j] << 24) | (data[j + 1] << 16) | (data[j + 2] << 8) | data[j + 3]) >>> 0;
+			}
+			for (let i = 16; i < 64; i++) {
+				const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+				const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+				w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+			}
+			let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+			for (let i = 0; i < 64; i++) {
+				const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+				const ch = (e & f) ^ ((~e) & g);
+				const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+				const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+				const maj = (a & b) ^ (a & c) ^ (b & c);
+				const temp2 = (S0 + maj) >>> 0;
+				h = g;
+				g = f;
+				f = e;
+				e = (d + temp1) >>> 0;
+				d = c;
+				c = b;
+				b = a;
+				a = (temp1 + temp2) >>> 0;
+			}
+			h0 = (h0 + a) >>> 0;
+			h1 = (h1 + b) >>> 0;
+			h2 = (h2 + c) >>> 0;
+			h3 = (h3 + d) >>> 0;
+			h4 = (h4 + e) >>> 0;
+			h5 = (h5 + f) >>> 0;
+			h6 = (h6 + g) >>> 0;
+			h7 = (h7 + h) >>> 0;
+		}
+		const out = [];
+		[h0, h1, h2, h3, h4, h5, h6, h7].forEach((value) => {
+			out.push((value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff);
+		});
+		return out;
+	}
+
+	// 生成 JavDB 旧版 API 签名（新版 V2 头之外保留作回退，不再单独依赖它）
 	static generateJavdbSignature() {
 		const timestamp = Math.floor(Date.now() / 1000);
 		const secretKey = '71cf27bb3c0bcdf207b64abecddc970098c7421ee7203b9cdae54478478a199e7d5a6e1a57691123c1a931c057842fb73ba3b3c83bcd69c17ccf174081e3d8aa';
@@ -4101,7 +4495,7 @@ static isDetailsPage() {
 		const { method = 'GET', retryOnAuth = true, auth = 'required' } = options;
 		const useAuth = auth !== 'never';
 
-		let url = `https://jdforrepam.com${path}`;
+		let url = `${this.JAVDB_API_ORIGIN}${path}`;
 		if (params) {
 			const query = params instanceof URLSearchParams
 				? params.toString()
@@ -4119,14 +4513,7 @@ static isDetailsPage() {
 			if (token) {
 				headers['Authorization'] = `Bearer ${token}`;
 			}
-			const response = await fetch(url, { method, headers });
-			let data = null;
-			try {
-				data = await response.json();
-			} catch (err) {
-				data = null;
-			}
-			return { response, data };
+			return await this.javdbSendSigned(method, url, headers);
 		};
 
 		// 不需要登录态的接口直接匿名请求，连登录请求都不发（少一次会话，降低风控风险）
